@@ -1,0 +1,336 @@
+version: '3.8'
+
+services:
+  # Infrastructure Services
+  mysql:
+    image: mysql:8.0.44-debian
+    container_name: mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: password
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      timeout: 20s
+      retries: 10
+
+  redis:
+    image: redis:8.4-rc1-alpine3.22
+    container_name: redis
+    environment:
+      - REDIS_AOF_ENABLED=yes
+      - REDIS_APPENDFSYNC=everysec
+      - REDIS_AUTO_AOF_REWRITE_PERCENTAGE=100
+      - REDIS_AUTO_AOF_REWRITE_MIN_SIZE=64mb
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  rabbitmq:
+    image: rabbitmq:4.1.5-management-alpine
+    container_name: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.2.0
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - "cluster.name=elasticsearch-message-service"
+      - "cluster.routing.allocation.disk.threshold_enabled=false"
+      - xpack.security.enabled=false
+      - xpack.security.http.ssl.enabled=false
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+
+  # Application Service - API + Workers
+  application_service:
+    build: 
+      context: ./application_service
+      dockerfile: Dockerfile
+    ports:
+      - "3001:3000"
+    environment: &app_env
+      RAILS_ENV: development
+      MYSQL_HOST: mysql
+      MYSQL_USER: root
+      MYSQL_PASSWORD: password
+      MYSQL_DATABASE: application_service_development
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: guest
+      RABBITMQ_PASS: guest
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - ./application_service:/app
+      - ./shared:/app/shared
+    command: >
+      sh -c "
+        rm -f /app/tmp/pids/server.pid &&
+        bundle exec rails db:create db:migrate &&
+        bundle exec rails server -b 0.0.0.0 -p 3000
+      "
+
+  application_service_worker:
+    build: 
+      context: ./application_service
+      dockerfile: Dockerfile
+    environment: *app_env
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - ./application_service:/app
+      - ./shared:/app/shared
+    command: bundle exec rails runner "ApplicationServiceStarter.start_consumers"
+    restart: unless-stopped
+
+  application_service_sidekiq:
+    build: 
+      context: ./application_service
+      dockerfile: Dockerfile
+    environment: *app_env
+    depends_on:
+      - application_service_worker
+    volumes:
+      - ./application_service:/app
+      - ./shared:/app/shared
+    command: bundle exec sidekiq -q application_counters
+    restart: unless-stopped
+
+  # Chat Service - API + Workers
+  chat_service:
+    build: 
+      context: ./chat_service
+      dockerfile: Dockerfile
+    ports:
+      - "3002:3000"
+    environment: &chat_env
+      RAILS_ENV: development
+      MYSQL_HOST: mysql
+      MYSQL_USER: root
+      MYSQL_PASSWORD: password
+      MYSQL_DATABASE: chat_service_development
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: guest
+      RABBITMQ_PASS: guest
+      APPLICATION_SERVICE_URL: http://application_service:3000
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      application_service:
+        condition: service_started
+    volumes:
+      - ./chat_service:/app
+      - ./shared:/app/shared
+    command: >
+      sh -c "
+        rm -f /app/tmp/pids/server.pid &&
+        bundle exec rails db:create db:migrate &&
+        bundle exec rails server -b 0.0.0.0 -p 3000
+      "
+
+  chat_service_worker:
+    build: 
+      context: ./chat_service
+      dockerfile: Dockerfile
+    environment: *chat_env
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      application_service:
+        condition: service_started
+    volumes:
+      - ./chat_service:/app
+      - ./shared:/app/shared
+    command: bundle exec rails runner "ChatServiceStarter.start_consumers"
+    restart: unless-stopped
+
+  chat_service_sidekiq_persistence:
+    build: 
+      context: ./chat_service
+      dockerfile: Dockerfile
+    environment: *chat_env
+    depends_on:
+      - chat_service_worker
+    volumes:
+      - ./chat_service:/app
+      - ./shared:/app/shared
+    command: bundle exec sidekiq -q chat_persistence
+    restart: unless-stopped
+
+  chat_service_sidekiq_counters:
+    build: 
+      context: ./chat_service
+      dockerfile: Dockerfile
+    environment: *chat_env
+    depends_on:
+      - chat_service_worker
+    volumes:
+      - ./chat_service:/app
+      - ./shared:/app/shared
+    command: bundle exec sidekiq -q chat_counters
+    restart: unless-stopped
+
+  # Message Service - API + Workers
+  message_service:
+    build: 
+      context: ./message_service
+      dockerfile: Dockerfile
+    ports:
+      - "3003:3000"
+    environment: &message_env
+      RAILS_ENV: development
+      MYSQL_HOST: mysql
+      MYSQL_USER: root
+      MYSQL_PASSWORD: password
+      MYSQL_DATABASE: message_service_development
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      RABBITMQ_HOST: rabbitmq 
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: guest
+      RABBITMQ_PASS: guest
+      ELASTICSEARCH_HOST: elasticsearch
+      ELASTICSEARCH_PORT: 9200
+      APPLICATION_SERVICE_URL: http://application_service:3000
+      CHAT_SERVICE_URL: http://chat_service:3000
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_started
+      application_service:
+        condition: service_started
+      chat_service:
+        condition: service_started
+    volumes:
+      - ./message_service:/app
+      - ./shared:/app/shared
+    command: >
+      sh -c "
+        rm -f /app/tmp/pids/server.pid &&
+        bundle exec rails db:create db:migrate &&
+        bundle exec rails server -b 0.0.0.0 -p 3000
+      "
+
+  message_service_worker:
+    build: 
+      context: ./message_service
+      dockerfile: Dockerfile
+    environment: *message_env
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_started
+      application_service:
+        condition: service_started
+      chat_service:
+        condition: service_started
+    volumes:
+      - ./message_service:/app
+      - ./shared:/app/shared
+    command: bundle exec rails runner "MessageServiceStarter.start_consumers"
+    restart: unless-stopped
+
+  message_service_sidekiq:
+    build: 
+      context: ./message_service
+      dockerfile: Dockerfile
+    environment: *message_env
+    depends_on:
+      - message_service_worker
+    volumes:
+      - ./message_service:/app
+      - ./shared:/app/shared
+    command: bundle exec sidekiq -q message_persistence
+    restart: unless-stopped
+
+  api_gateway:
+    build: 
+      context: ./api_gateway
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      RAILS_ENV: development
+      APPLICATION_SERVICE_URL: http://application_service:3000
+      CHAT_SERVICE_URL: http://chat_service:3000
+      MESSAGE_SERVICE_URL: http://message_service:3000
+      ALLOWED_HOST: localhost
+    depends_on:
+      application_service:
+        condition: service_started
+      chat_service:
+        condition: service_started
+      message_service:
+        condition: service_started
+    volumes:
+      - ./api_gateway:/app
+    command: >
+      sh -c "
+        rm -f /app/tmp/pids/server.pid &&
+        bundle exec rails server -b 0.0.0.0 -p 3000
+      "
+      
+volumes:
+  mysql_data:
+  redis_data:
+  rabbitmq_data:
+  elasticsearch_data:

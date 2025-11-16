@@ -1,0 +1,11 @@
+development:
+  host: <%= ENV['ELASTICSEARCH_HOST'] || 'localhost' %>
+  port: <%= ENV['ELASTICSEARCH_PORT'] || 9200 %>
+
+test:
+  host: <%= ENV['ELASTICSEARCH_HOST'] || 'localhost' %>
+  port: <%= ENV['ELASTICSEARCH_PORT'] || 9200 %>
+
+production:
+  host: <%= ENV['ELASTICSEARCH_HOST'] %>
+  port: <%= ENV['ELASTICSEARCH_PORT'] %>
